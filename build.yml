@@ -1,0 +1,185 @@
+name: Build ClockColor
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Write sources
+        run: |
+          mkdir -p app/src/main/assets app/src/main/java/my/clockcolor
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  maven { url 'https://api.xposed.info/' }
+              }
+          }
+          include ':app'
+          EOF
+
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+              namespace 'my.clockcolor'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'my.clockcolor'
+                  minSdk 34
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+              }
+          }
+          dependencies { compileOnly 'de.robv.android.xposed:api:82' }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <application android:label="ClockColor">
+                  <activity android:name=".Settings1" android:exported="true"
+                      android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <meta-data android:name="xposedmodule" android:value="true" />
+                  <meta-data android:name="xposedminversion" android:value="82" />
+                  <meta-data android:name="xposeddescription" android:value="Status bar clock colors" />
+              </application>
+          </manifest>
+          EOF
+
+          echo 'my.clockcolor.Main' > app/src/main/assets/xposed_init
+
+          cat > app/src/main/java/my/clockcolor/Main.java <<'EOF'
+          package my.clockcolor;
+
+          import android.provider.Settings;
+          import android.text.SpannableString;
+          import android.text.style.ForegroundColorSpan;
+          import android.text.style.RelativeSizeSpan;
+          import android.graphics.Color;
+          import android.widget.TextView;
+
+          import de.robv.android.xposed.IXposedHookLoadPackage;
+          import de.robv.android.xposed.XC_MethodHook;
+          import de.robv.android.xposed.XposedHelpers;
+          import de.robv.android.xposed.callbacks.XC_LoadPackage;
+
+          public class Main implements IXposedHookLoadPackage {
+              @Override
+              public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lp) {
+                  if (!lp.packageName.equals("com.android.systemui")) return;
+
+                  XposedHelpers.findAndHookMethod(TextView.class, "setText",
+                          CharSequence.class, TextView.BufferType.class, new XC_MethodHook() {
+                      @Override
+                      protected void beforeHookedMethod(MethodHookParam p) {
+                          TextView v = (TextView) p.thisObject;
+                          if (!v.getClass().getName().endsWith("MiuiClock")) return;
+                          CharSequence text = (CharSequence) p.args[0];
+                          if (text == null || text.length() == 0) return;
+                          String cfg = Settings.Global.getString(
+                                  v.getContext().getContentResolver(), "clockcolor_cfg");
+                          if (cfg == null) return;
+                          try {
+                              String[] c = cfg.split(",");
+                              SpannableString s = new SpannableString(text);
+                              int nl = text.toString().indexOf('\n');
+                              style(s, 0, nl < 0 ? s.length() : nl, c[0], c[2]);
+                              if (nl >= 0) style(s, nl + 1, s.length(), c[1], c[3]);
+                              p.args[0] = s;
+                          } catch (RuntimeException ignored) { }
+                      }
+                  });
+              }
+
+              static void style(SpannableString s, int a, int b, String color, String size) {
+                  s.setSpan(new ForegroundColorSpan(Color.parseColor(color)), a, b, 33);
+                  s.setSpan(new RelativeSizeSpan(Integer.parseInt(size) / 100f), a, b, 33);
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/my/clockcolor/Settings1.java <<'EOF'
+          package my.clockcolor;
+
+          import android.app.Activity;
+          import android.graphics.Color;
+          import android.os.Bundle;
+          import android.widget.*;
+
+          public class Settings1 extends Activity {
+              @Override
+              protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  LinearLayout box = new LinearLayout(this);
+                  box.setOrientation(LinearLayout.VERTICAL);
+                  box.setPadding(48, 120, 48, 48);
+                  String[] labels = {"Line 1 color", "Line 2 color",
+                          "Line 1 size %", "Line 2 size %"};
+                  String[] def = {"#FF5555", "#55DDFF", "100", "100"};
+                  EditText[] f = new EditText[4];
+                  for (int i = 0; i < 4; i++) {
+                      TextView t = new TextView(this);
+                      t.setText(labels[i]);
+                      box.addView(t);
+                      f[i] = new EditText(this);
+                      f[i].setText(getPreferences(0).getString("f" + i, def[i]));
+                      box.addView(f[i]);
+                  }
+                  Button save = new Button(this);
+                  save.setText("Apply");
+                  save.setOnClickListener(x -> {
+                      try {
+                          String[] val = new String[4];
+                          for (int i = 0; i < 4; i++) val[i] = f[i].getText().toString().trim();
+                          Color.parseColor(val[0]);
+                          Color.parseColor(val[1]);
+                          for (int i = 2; i < 4; i++) {
+                              int n = Integer.parseInt(val[i]);
+                              if (n < 50 || n > 200) throw new IllegalArgumentException();
+                          }
+                          String cfg = String.join(",", val);
+                          Process proc = new ProcessBuilder("su", "-c",
+                                  "settings put global clockcolor_cfg '" + cfg + "'").start();
+                          if (proc.waitFor() != 0) throw new IllegalStateException();
+                          for (int i = 0; i < 4; i++)
+                              getPreferences(0).edit().putString("f" + i, val[i]).apply();
+                          Toast.makeText(this, "Saved", 0).show();
+                      } catch (Exception e) {
+                          Toast.makeText(this, "Check values / root access", 1).show();
+                      }
+                  });
+                  box.addView(save);
+                  setContentView(box);
+              }
+          }
+          EOF
+
+      - name: Build
+        run: gradle assembleDebug
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ClockColor
+          path: app/build/outputs/apk/debug/*.apk
